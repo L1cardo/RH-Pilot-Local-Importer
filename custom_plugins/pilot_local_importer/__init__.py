@@ -9,6 +9,18 @@ from io import BytesIO
 from openpyxl import load_workbook
 from collections import defaultdict
 
+# 优化：预定义颜色映射字典，提升查找速度
+COLOR_MAP = {
+    "Blue": "#0022ff", "蓝": "#0022ff",
+    "Orange": "#ff5500", "橙": "#ff5500",
+    "Green": "#00ff22", "绿": "#00ff22",
+    "Red": "#ff0055", "红": "#ff0055",
+    "Yellow": "#ddff00", "黄": "#ddff00",
+    "Purple": "#7700ff", "紫": "#7700ff",
+    "Cyan": "#00ffdd", "青": "#00ffdd",
+    "Grey": "#aaaaaa", "灰": "#aaaaaa"
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -26,9 +38,21 @@ def import_pilots(importer_class, rhapi, data, args):
 
     heats = defaultdict(list)
 
+    # 优化：创建查找表，避免重复数据库查询
+    pilot_lookup = {(p.name, p.callsign): p for p in rhapi.db.pilots}
+
     logger.info("Importing Pilots...")
     for index, row in enumerate(sheet.iter_rows(values_only=True)):
+        # 安全检查：确保行不为空且至少有6列
+        if not row or len(row) < 6:
+            logger.warning(f"Row {index} is incomplete or malformed, skipping")
+            continue
+
         if index == 0:
+            # 安全检查：确保class_name不为空
+            if not row[0]:
+                logger.error("Class name cannot be empty in row 0")
+                return False
             class_name = row[0]
         elif index != 1:
             pilot_heat = row[0]
@@ -37,33 +61,47 @@ def import_pilots(importer_class, rhapi, data, args):
             pilot_team = row[3]
             pilot_frequency = row[4]
             pilot_color = get_pilot_color(row[5])
+
             if pilot_heat and pilot_name and pilot_callsign:
-                pilot = {
-                    "heat": pilot_heat,
-                    "name": pilot_name,
-                    "callsign": pilot_callsign,
-                    "team": pilot_team,
-                    "frequency": pilot_frequency,
-                    "color": pilot_color,
-                }
+                # 安全检查：验证数据类型
+                if isinstance(pilot_heat, (int, float, str)) and isinstance(pilot_name, str) and isinstance(pilot_callsign, str):
+                    pilot = {
+                        "heat": int(pilot_heat) if isinstance(pilot_heat, (int, float)) else str(pilot_heat),
+                        "name": str(pilot_name).strip(),
+                        "callsign": str(pilot_callsign).strip(),
+                        "team": str(pilot_team).strip() if pilot_team else "",
+                        "frequency": str(pilot_frequency).strip() if pilot_frequency else "",
+                        "color": pilot_color,
+                    }
+                else:
+                    logger.warning(f"Invalid data types in row {index}, skipping")
+                    continue
 
-            existing_pilot = check_existing_pilot(rhapi, pilot)
-            if not existing_pilot:
-                rhapi.db.pilot_add(
-                    name=pilot["name"],
-                    callsign=pilot["callsign"],
-                    team=pilot["team"],
-                    color=pilot["color"],
-                )
-                logger.info(f"Pilot added: {pilot}")
-            else:
-                logger.info(f"Pilot alredy exists: {pilot}")
+                # 优化：使用查找表快速检查飞行员是否存在
+                pilot_key = (pilot["name"], pilot["callsign"])
+                existing_pilot = pilot_lookup.get(pilot_key)
 
-            pilot_id = get_pilot_id(rhapi, pilot)
-            heats[pilot_heat].append(pilot_id)
+                if not existing_pilot:
+                    rhapi.db.pilot_add(
+                        name=pilot["name"],
+                        callsign=pilot["callsign"],
+                        team=pilot["team"],
+                        color=pilot["color"],
+                    )
+                    logger.info(f"Pilot added: {pilot}")
+                else:
+                    logger.info(f"Pilot alredy exists: {pilot}")
+
+                pilot_id = get_pilot_id(rhapi, pilot)
+                heats[pilot_heat].append(pilot_id)
 
     # rhapi.ui.broadcast_pilots()
     logger.info("Import Pilots complete")
+
+    # 安全检查：确保class_name有效
+    if not class_name:
+        logger.error("No valid class name found in Excel file")
+        return False
 
     # Generate heats
     import_heats(rhapi, class_name, heats)
@@ -72,7 +110,9 @@ def import_pilots(importer_class, rhapi, data, args):
 
 
 def import_heats(rhapi, class_name, heats):
-    existing_class = check_existing_class(rhapi, class_name)
+    # 优化：创建比赛级别查找表，避免重复查询
+    class_lookup = {rc.name: rc for rc in rhapi.db.raceclasses}
+    existing_class = class_lookup.get(class_name)
 
     if not existing_class:
         race_class = rhapi.db.raceclass_add(name=class_name)
@@ -88,11 +128,22 @@ def import_heats(rhapi, class_name, heats):
             # Get all slots for this heat
             slots = rhapi.db.slots_by_heat(new_heat.id)
 
+            # 安全检查：确保slots不为空
+            if not slots:
+                logger.error(f"No slots available for heat {heat_name}")
+                continue
+
             for index, pilot_id in enumerate(pilot_ids):
+                # 安全检查：防止索引越界
+                if index >= len(slots):
+                    logger.warning(f"Not enough slots in heat {heat_name} for pilot {pilot_id}")
+                    break
+
                 slot_id = slots[index].id
                 rhapi.db.slot_alter(
                     slot_id, method=ProgramMethod.ASSIGN, pilot=pilot_id
                 )
+
         rhapi.ui.message_notify(
             rhapi.__("Race Class, Pilots and Heats imported successfully")
         )
@@ -138,29 +189,12 @@ def get_pilot_id(rhapi, pilot):
 
 
 def get_pilot_color(color):
-    pilot_color = "#FFFFFF"
-
+    # 优化：如果是十六进制颜色，直接返回
     if is_hex_color(color):
-        pilot_color = color
-    else:
-        if color in ("Blue", "蓝"):
-            pilot_color = "#0022ff"
-        elif color in ("Orange", "橙"):
-            pilot_color = "#ff5500"
-        elif color in ("Green", "绿"):
-            pilot_color = "#00ff22"
-        elif color in ("Red", "红"):
-            pilot_color = "#ff0055"
-        elif color in ("Yellow", "黄"):
-            pilot_color = "#ddff00"
-        elif color in ("Purple", "紫"):
-            pilot_color = "#7700ff"
-        elif color in ("Cyan", "青"):
-            pilot_color = "#00ffdd"
-        elif color in ("Grey", "灰"):
-            pilot_color = "#aaaaaa"
+        return color
 
-    return pilot_color
+    # 优化：使用字典查找，比多个if-elif更快
+    return COLOR_MAP.get(color, "#FFFFFF")  # 默认白色
 
 
 def is_hex_color(color):
